@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>GravityEdge</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: transparent; }
+  canvas { position: fixed; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<script>
+// ─── CONFIG — edytuj te wartości ───────────────────────────────────────────
+const CFG = {
+  strength:    32,      // siła zakrzywienia w px (20–50)
+  zoneHeight:  60,      // strefa efektu w px nad krawędzią navbaru
+  navbarHeight:52,      // wysokość navbaru w px (musi pasować do Twojego)
+  navbarEdge: "bottom", // "bottom" = navbar na dole, "top" = navbar na górze
+  curve:      "horizon",// "horizon" | "cubic" | "linear" | "bell"
+  bgColor:    [8,8,8],  // kolor tła RGB (Abyss = [8,8,8])
+}
+// ───────────────────────────────────────────────────────────────────────────
+
+const canvas = document.getElementById("cv")
+const gl     = canvas.getContext("webgl", { alpha: true, premultipliedAlpha: false })
+
+if (!gl) {
+  document.body.innerHTML = "<p style='color:#666;padding:2rem;font-family:sans-serif'>WebGL not supported</p>"
+}
+
+// ── Vertex shader ──────────────────────────────────────────────────────────
+const VS = `
+  attribute vec2 a_pos;
+  varying vec2 v_uv;
+  void main() {
+    v_uv = a_pos * 0.5 + 0.5;
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+  }
+`
+
+// ── Fragment shader ─────────────────────────────────────────────────────────
+// Rysuje tylko strefę efektu — reszta jest transparent
+// Przechwytuje scroll z parent page przez postMessage
+const FS = `
+  precision highp float;
+  varying vec2 v_uv;
+
+  uniform sampler2D u_tex;   // tekstura z offsecreen canvas
+  uniform float u_strength;  // siła displacemet w UV
+  uniform float u_zone;      // strefa efektu w UV (0..1)
+  uniform float u_navbar;    // pozycja krawędzi navbaru w UV (0..1)
+  uniform int   u_edge;      // 0 = bottom navbar, 1 = top navbar
+  uniform int   u_curve;     // 0=horizon 1=cubic 2=linear 3=bell
+  uniform vec2  u_res;       // rozdzielczość
+
+  float horizonCurve(float t) {
+    if (t < 0.12) return 1.0 - t * 0.4;
+    float tt = (t - 0.12) / 0.88;
+    return pow(max(0.0, 1.0 - tt), 2.8) * 0.95;
+  }
+  float cubicCurve(float t)  { return pow(1.0 - t, 2.2); }
+  float linearCurve(float t) { return 1.0 - t; }
+  float bellCurve(float t)   { return sin(t * 3.14159); }
+
+  float getCurve(float t) {
+    if (u_curve == 0) return horizonCurve(t);
+    if (u_curve == 1) return cubicCurve(t);
+    if (u_curve == 2) return linearCurve(t);
+    return bellCurve(t);
+  }
+
+  void main() {
+    float y = v_uv.y;
+
+    float edgeY  = u_navbar;
+    float zoneUV = u_zone;
+    float dist   = 0.0;
+    bool  inZone = false;
+
+    if (u_edge == 0) {
+      // Navbar na dole — krawędź górna navbaru
+      dist   = edgeY - y;
+      inZone = y > (edgeY - zoneUV) && y < edgeY;
+    } else {
+      // Navbar na górze — krawędź dolna navbaru
+      dist   = y - edgeY;
+      inZone = y > edgeY && y < (edgeY + zoneUV);
+    }
+
+    if (!inZone) {
+      gl_FragColor = vec4(0.0);
+      return;
+    }
+
+    float t   = dist / zoneUV;
+    float mag = getCurve(t);
+
+    // Displacement w UV — przyciąganie ku krawędzi
+    float dispUV = mag * u_strength;
+
+    vec2 uv = v_uv;
+    if (u_edge == 0) {
+      uv.y += dispUV;
+    } else {
+      uv.y -= dispUV;
+    }
+
+    uv = clamp(uv, 0.0, 1.0);
+    gl_FragColor = texture2D(u_tex, uv);
+  }
+`
+
+// ── Compile shaders ────────────────────────────────────────────────────────
+function compile(type, src) {
+  const s = gl.createShader(type)
+  gl.shaderSource(s, src)
+  gl.compileShader(s)
+  return s
+}
+
+const prog = gl.createProgram()
+gl.attachShader(prog, compile(gl.VERTEX_SHADER, VS))
+gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FS))
+gl.linkProgram(prog)
+gl.useProgram(prog)
+
+// ── Fullscreen quad ────────────────────────────────────────────────────────
+const buf = gl.createBuffer()
+gl.bindBuffer(gl.ARRAY_BUFFER, buf)
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW)
+const aPos = gl.getAttribLocation(prog, "a_pos")
+gl.enableVertexAttribArray(aPos)
+gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0)
+
+// ── Uniforms ───────────────────────────────────────────────────────────────
+const uTex      = gl.getUniformLocation(prog, "u_tex")
+const uStrength = gl.getUniformLocation(prog, "u_strength")
+const uZone     = gl.getUniformLocation(prog, "u_zone")
+const uNavbar   = gl.getUniformLocation(prog, "u_navbar")
+const uEdge     = gl.getUniformLocation(prog, "u_edge")
+const uCurve    = gl.getUniformLocation(prog, "u_curve")
+const uRes      = gl.getUniformLocation(prog, "u_res")
+
+// ── Texture (offscreen canvas snapshot) ───────────────────────────────────
+const tex = gl.createTexture()
+gl.bindTexture(gl.TEXTURE_2D, tex)
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+
+// Offscreen canvas — renderuje treść strony co klatkę
+// W trybie iframe: treść jest przekazywana przez postMessage jako ImageBitmap lub DataURL
+// Tu renderujemy placeholder który można podmienić
+
+const oc     = document.createElement("canvas")
+const octx   = oc.getContext("2d")
+let   W = 0, H = 0
+let   scrollY    = 0
+let   targetScrollY = 0
+let   pageSnapshot  = null  // ImageBitmap z parent page (przez postMessage)
+
+// ── Rozmiar ────────────────────────────────────────────────────────────────
+function resize() {
+  W = window.innerWidth
+  H = window.innerHeight
+  canvas.width  = W * devicePixelRatio
+  canvas.height = H * devicePixelRatio
+  canvas.style.width  = W + "px"
+  canvas.style.height = H + "px"
+  oc.width  = W
+  oc.height = H
+  gl.viewport(0, 0, canvas.width, canvas.height)
+}
+resize()
+window.addEventListener("resize", resize)
+
+// ── Kurwa mapowanie curve string → int ────────────────────────────────────
+const curveMap = { horizon: 0, cubic: 1, linear: 2, bell: 3 }
+const edgeMap  = { bottom: 0, top: 1 }
+
+// ── Komunikacja z Framer parent page ──────────────────────────────────────
+// Framer wysyła scroll position przez window.postMessage
+// Dodaj ten kod do Framer Custom Code (End of body):
+//
+//   window.addEventListener("scroll", () => {
+//     const iframe = document.querySelector("iframe[data-gravity]")
+//     if (iframe) iframe.contentWindow.postMessage({ type: "scroll", y: window.scrollY }, "*")
+//   })
+//
+window.addEventListener("message", (e) => {
+  if (!e.data) return
+  if (e.data.type === "scroll") {
+    targetScrollY = e.data.y || 0
+  }
+  if (e.data.type === "config") {
+    Object.assign(CFG, e.data.config)
+  }
+})
+
+// ── Render do offscreen canvas (placeholder / fallback) ───────────────────
+// W produkcji: snapshot strony przychodzi przez postMessage
+// Tu renderujemy kolor tła z lekkim displacement preview
+function renderOffscreen() {
+  const [r,g,b] = CFG.bgColor
+  octx.fillStyle = `rgb(${r},${g},${b})`
+  octx.fillRect(0, 0, W, H)
+  // Placeholder content dla preview
+  octx.fillStyle = "rgba(148,148,148,0.6)"
+  octx.font = `${Math.round(W * 0.04)}px Georgia, serif`
+  octx.textBaseline = "top"
+  const lines = [
+    "OVER LIGHT & OVER DARKNESS",
+    "OVER NOISE & OVER SILENCE",
+    "OVER HERE & OVER THERE",
+    "OVER SPACE & OVER TIME",
+  ]
+  lines.forEach((l, i) => octx.fillText(l, 36, i * W * 0.055 + 40 - (scrollY % (W * 0.22))))
+}
+
+// ── Upload texture ─────────────────────────────────────────────────────────
+function uploadTexture() {
+  gl.bindTexture(gl.TEXTURE_2D, tex)
+  if (pageSnapshot) {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, pageSnapshot)
+  } else {
+    renderOffscreen()
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, oc)
+  }
+}
+
+// ── Main loop ──────────────────────────────────────────────────────────────
+function render() {
+  scrollY += (targetScrollY - scrollY) * 0.1
+
+  uploadTexture()
+
+  gl.clearColor(0, 0, 0, 0)
+  gl.clear(gl.COLOR_BUFFER_BIT)
+  gl.enable(gl.BLEND)
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
+
+  const navbarUV = CFG.navbarEdge === "bottom"
+    ? 1.0 - (CFG.navbarHeight / H)
+    : CFG.navbarHeight / H
+
+  const strengthUV = CFG.strength / H
+  const zoneUV     = CFG.zoneHeight / H
+
+  gl.uniform1i(uTex,      0)
+  gl.uniform1f(uStrength, strengthUV)
+  gl.uniform1f(uZone,     zoneUV)
+  gl.uniform1f(uNavbar,   navbarUV)
+  gl.uniform1i(uEdge,     edgeMap[CFG.navbarEdge] ?? 0)
+  gl.uniform1i(uCurve,    curveMap[CFG.curve] ?? 0)
+  gl.uniform2f(uRes,      W, H)
+
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+  requestAnimationFrame(render)
+}
+
+render()
+</script>
+</body>
+</html>
